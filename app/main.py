@@ -2,18 +2,29 @@
 
 把同一段口播的原录与最多 3 版补录按句拼回完整成片：
 在成片采样点上限内，选择换版次数最少的剪法。
+
+上传的 WAV 由 Starlette 落到临时文件（UploadFile），这里只从文件中读文件头
+和求解后真正用到的 PCM 区间；成片分块写入临时 WAV，确认完整后才发布。
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
+import wave
 from datetime import datetime, timezone
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, RedirectResponse
 from pydantic import ValidationError
 
-from .audio import WavData, WavFormatError, parse_wav, write_wav
+from .audio import (
+    BYTES_PER_SAMPLE,
+    ShortSourceReadError,
+    WavFormatError,
+    WavSource,
+)
 from .models import ORIGINAL, PlanSpec
 from .solver import PlanInputError, build_context, solve
 from .storage import JobStore
@@ -21,13 +32,16 @@ from .storage import JobStore
 JOB_DIR = os.environ.get("JOB_DIR", "./data/jobs")
 store = JobStore(JOB_DIR)
 
+# 上传部件超过 1 MiB 时 Starlette 自动落到磁盘临时文件；这里只在打开时读文件头，
+# 求解后再按区间流式读取，全程 PCM 缓冲只是固定 64 KiB 的块。
 app = FastAPI(
     title="电台口播补录剪接服务",
-    version="1.0.0",
+    version="1.1.0",
     description=(
         "接收同一段口播的原录与最多 3 版补录（同采样率的 16 位单声道 PCM WAV），"
         "按句界采样点与约束把全片按原句序拼回：在成片采样点上限内选换版次数最少的剪法。"
         "返回成片 WAV 与逐段清单；无解时说明原因、不生成成片。"
+        "剪接按区间流式读取，额外内存不随上传总量、单句长度或成片长度增长。"
     ),
 )
 
@@ -87,107 +101,169 @@ async def create_job(
     except ValidationError as exc:
         raise _unprocessable("invalid_spec", "spec 校验失败", json.loads(exc.json()))
 
-    # 2) 读取并校验各版 WAV
+    # 2) 打开并校验各版 WAV；只读文件头，不把 PCM 读进内存
     uploads = {
         ORIGINAL: original,
         "pickup_1": pickup_1,
         "pickup_2": pickup_2,
         "pickup_3": pickup_3,
     }
-    wavs: dict[str, WavData] = {}
+    sources: dict[str, WavSource] = {}
     filenames: dict[str, str | None] = {}
-    for vid, up in uploads.items():
-        if up is None:
-            continue
-        data = await up.read()
-        try:
-            wavs[vid] = parse_wav(data, label=up.filename or vid)
-        except WavFormatError as exc:
-            raise _unprocessable("invalid_wav", str(exc))
-        filenames[vid] = up.filename
-
-    # 3) spec 中的版本必须与上传的文件一一对应
-    spec_versions = set(plan.versions)
-    file_versions = set(wavs)
-    if spec_versions != file_versions:
-        raise _unprocessable(
-            "version_file_mismatch",
-            "spec.versions 与实际上传的 WAV 文件不一致",
-            {
-                "spec_only": sorted(spec_versions - file_versions),
-                "file_only": sorted(file_versions - spec_versions),
-            },
-        )
-
-    # 4) 采样率必须一致
-    rates = {vid: w.sample_rate for vid, w in wavs.items()}
-    if len(set(rates.values())) != 1:
-        raise _unprocessable("sample_rate_mismatch", "各版本采样率不一致", rates)
-
-    # 5) 句界 / 约束与音频对齐
+    job_id: str | None = None
     try:
-        ctx = build_context(plan, {vid: w.n_frames for vid, w in wavs.items()})
-    except PlanInputError as exc:
-        raise _unprocessable("invalid_plan", str(exc), exc.details)
+        for vid, up in uploads.items():
+            if up is None:
+                continue
+            label = up.filename or vid
+            try:
+                sources[vid] = WavSource.open(up.file, label=label, version=vid)
+            except WavFormatError as exc:
+                raise _unprocessable("invalid_wav", str(exc))
+            filenames[vid] = up.filename
 
-    # 6) 求解
-    outcome = solve(ctx)
+        # 3) spec 中的版本必须与上传的文件一一对应
+        spec_versions = set(plan.versions)
+        file_versions = set(sources)
+        if spec_versions != file_versions:
+            raise _unprocessable(
+                "version_file_mismatch",
+                "spec.versions 与实际上传的 WAV 文件不一致",
+                {
+                    "spec_only": sorted(spec_versions - file_versions),
+                    "file_only": sorted(file_versions - spec_versions),
+                },
+            )
 
-    job_id = store.new_job_id()
-    meta = {
-        "job_id": job_id,
-        "created_at": _utcnow(),
-        "status": "done" if outcome.solution else "failed",
-        "filenames": filenames,
-        "spec": json.loads(plan.model_dump_json()),
-        "error": None,
-    }
+        # 4) 采样率必须一致
+        rates = {vid: s.sample_rate for vid, s in sources.items()}
+        if len(set(rates.values())) != 1:
+            raise _unprocessable("sample_rate_mismatch", "各版本采样率不一致", rates)
 
-    manifest = None
-    if outcome.solution is not None:
-        sol = outcome.solution
-        segments = []
-        parts = []
-        offset = 0
-        for i, vid in enumerate(sol.assignment):
-            vs = plan.versions[vid]
-            j = i - vs.first_sentence
-            start, end = vs.boundaries[j], vs.boundaries[j + 1]
-            parts.append(wavs[vid].slice(start, end))
-            segments.append({
-                "segment_index": i,
-                "sentence_index": i,
-                "source_version": vid,
-                "source_start_sample": start,
-                "source_end_sample": end,
-                "output_start_sample": offset,
-                "output_end_sample": offset + (end - start),
-            })
-            offset += end - start
-        sample_rate = wavs[ORIGINAL].sample_rate
-        store.write_audio(job_id, write_wav(b"".join(parts), sample_rate))
-        manifest = {
+        # 5) 句界 / 约束与音频对齐
+        try:
+            ctx = build_context(plan, {vid: s.n_frames for vid, s in sources.items()})
+        except PlanInputError as exc:
+            raise _unprocessable("invalid_plan", str(exc), exc.details)
+
+        # 6) 求解（只用元数据，不读 PCM）
+        outcome = solve(ctx)
+
+        job_id = store.new_job_id()
+        meta = {
             "job_id": job_id,
-            "sample_rate": sample_rate,
-            "channels": 1,
-            "sample_width_bytes": 2,
-            "sentence_count": ctx.sentence_count,
-            "switch_count": sol.switch_count,
-            "total_output_samples": sol.total_samples,
-            "max_output_samples": plan.max_output_samples,
-            "segments": segments,
-        }
-        store.write_json(job_id, "manifest.json", manifest)
-    else:
-        failure = outcome.failure
-        meta["error"] = {
-            "code": failure.code,
-            "message": failure.message,
-            "details": failure.details,
+            "created_at": _utcnow(),
+            "status": "done" if outcome.solution else "failed",
+            "filenames": filenames,
+            "spec": json.loads(plan.model_dump_json()),
+            "error": None,
         }
 
-    store.write_json(job_id, "meta.json", meta)
+        manifest = None
+        if outcome.solution is not None:
+            sol = outcome.solution
+            sample_rate = sources[ORIGINAL].sample_rate
+            segments = await run_in_threadpool(
+                _write_output, sources, job_id, sol, plan, sample_rate
+            )
+            manifest = {
+                "job_id": job_id,
+                "sample_rate": sample_rate,
+                "channels": 1,
+                "sample_width_bytes": 2,
+                "sentence_count": ctx.sentence_count,
+                "switch_count": sol.switch_count,
+                "total_output_samples": sol.total_samples,
+                "max_output_samples": plan.max_output_samples,
+                "segments": segments,
+            }
+            store.write_json(job_id, "manifest.json", manifest)
+        else:
+            failure = outcome.failure
+            meta["error"] = {
+                "code": failure.code,
+                "message": failure.message,
+                "details": failure.details,
+            }
+
+        store.write_json(job_id, "meta.json", meta)
+    except ShortSourceReadError as exc:
+        # 选中的句段读不够：整单退回，不发布成片或清单。
+        if job_id is not None:
+            store.remove_job(job_id)
+        raise _unprocessable("short_source_read", str(exc), {
+            "filename": exc.label,
+            **exc.details,
+        })
+    except OSError as exc:
+        if job_id is not None:
+            store.remove_job(job_id)
+        if exc.errno == errno.ENOSPC:
+            raise _unprocessable("output_write_failed", "成片写入失败：磁盘空间不足")
+        raise
+    except BaseException:
+        # 任何中途失败都不留半成品任务。
+        if job_id is not None:
+            store.remove_job(job_id)
+        raise
+    finally:
+        for s in sources.values():
+            s.close()
+
     return _job_payload(meta, manifest)
+
+
+def _write_output(
+    sources: dict[str, WavSource],
+    job_id: str,
+    sol,
+    plan: PlanSpec,
+    sample_rate: int,
+) -> list[dict]:
+    """按解逐句把源区间流式写入临时 WAV，成功后原子发布；返回清单 segments。"""
+    tmp_path = store.audio_tmp_path(job_id)
+    segments: list[dict] = []
+    offset = 0
+    try:
+        with wave.open(str(tmp_path), "wb") as out:
+            out.setnchannels(1)
+            out.setsampwidth(BYTES_PER_SAMPLE)
+            out.setframerate(sample_rate)
+            # 先把总帧数写进文件头（值来自求解结果），避免边写边回补头部。
+            out.setnframes(sol.total_samples)
+            for i, vid in enumerate(sol.assignment):
+                vs = plan.versions[vid]
+                j = i - vs.first_sentence
+                start, end = vs.boundaries[j], vs.boundaries[j + 1]
+                sources[vid].copy_range(start, end, out)
+                segments.append({
+                    "segment_index": i,
+                    "sentence_index": i,
+                    "source_version": vid,
+                    "source_start_sample": start,
+                    "source_end_sample": end,
+                    "output_start_sample": offset,
+                    "output_end_sample": offset + (end - start),
+                })
+                offset += end - start
+            # 防御：头里声明的总帧数必须全部写满，否则说明有区间读了假数据。
+            written = out.tell()
+            if written != sol.total_samples:
+                missing = sol.total_samples - written
+                last = sol.assignment[-1]
+                vs = plan.versions[last]
+                raise ShortSourceReadError(
+                    sources[last].label, last,
+                    vs.boundaries[-2], vs.boundaries[-1],
+                    vs.boundaries[-1] - vs.boundaries[-2],
+                    (vs.boundaries[-1] - vs.boundaries[-2]) - missing,
+                )
+        store.publish_audio(job_id, tmp_path)
+    except BaseException:
+        # 未发布的成片临时文件一律删除；任务目录由调用方负责清理。
+        store.discard_audio(tmp_path)
+        raise
+    return segments
 
 
 @app.get("/jobs", summary="列出全部任务")

@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
 import uuid
 from pathlib import Path
 
@@ -28,9 +30,11 @@ class JobStore:
     def write_json(self, job_id: str, name: str, payload: dict) -> None:
         d = self._dir(job_id)
         d.mkdir(parents=True, exist_ok=True)
-        (d / name).write_text(
+        tmp = d / f".{name}.tmp"
+        tmp.write_text(
             json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
         )
+        os.replace(tmp, d / name)
 
     def read_json(self, job_id: str, name: str) -> dict | None:
         p = self._dir(job_id) / name
@@ -38,10 +42,25 @@ class JobStore:
             return None
         return json.loads(p.read_text(encoding="utf-8"))
 
-    def write_audio(self, job_id: str, data: bytes) -> None:
+    # -- 成片 WAV 先写临时文件，核对完整后才原子发布 ----------------------
+
+    def audio_tmp_path(self, job_id: str) -> Path:
         d = self._dir(job_id)
         d.mkdir(parents=True, exist_ok=True)
-        (d / "output.wav").write_bytes(data)
+        return d / ".output.wav.part"
+
+    def publish_audio(self, job_id: str, tmp_path: Path) -> None:
+        os.replace(tmp_path, self._dir(job_id) / "output.wav")
+
+    def discard_audio(self, tmp_path: Path) -> None:
+        try:
+            tmp_path.unlink()
+        except FileNotFoundError:
+            pass
+
+    def remove_job(self, job_id: str) -> None:
+        # 任务目录只含本次提交的产物，退回时整个清掉，不留半成品。
+        shutil.rmtree(self._dir(job_id), ignore_errors=True)
 
     def audio_path(self, job_id: str) -> Path | None:
         p = self._dir(job_id) / "output.wav"
